@@ -4,14 +4,15 @@ TypeScript monorepo (Nx + pnpm) for the **PostgreSQL mTLS gateway** and its
 future management UI. The gateway is a TypeScript/NestJS re-implementation of
 the original Python `cb-pg-mtls-gateway`: it fronts an internal-only PostgreSQL
 over a public TCP endpoint, admitting only holders of a client certificate
-signed by a private CA (access keyed on the cert **CN**, not source IP), and
-forwards to a **read-only** DB role.
+signed by a private CA, and forwards to a **read-only** DB role. Every statement
+and its result is written to an audit database, and certificates are managed
+(registered / revoked) in that database.
 
 ## Layout
 
 | Project | Type | Purpose |
 |---|---|---|
-| `apps/gateway` | NestJS (standalone context) | The raw TCP mTLS proxy. Speaks the Postgres SSL negotiation, terminates mTLS, enforces the CN allowlist, pipes to the internal PG. No HTTP. |
+| `apps/gateway` | NestJS (standalone context) | The raw TCP mTLS proxy. Speaks the Postgres SSL negotiation, terminates mTLS, admits only registered certificates, audits every statement, forwards to the internal PG. Also hosts the admin CLI (`node main.js cert|audit ...`). No HTTP. |
 | `apps/api` | NestJS (HTTP) | Management backend for the UI (list/issue/revoke CNs, audit) — scaffold, to be built out. |
 | `apps/web` | React + Vite | Admin UI — scaffold, to be built out. |
 | `packages/shared` | TS library | Shared types/DTOs between `api` and `web`. |
@@ -22,15 +23,64 @@ forwards to a **read-only** DB role.
 psql "sslmode=verify-full host=<proxy> port=<port>
       sslrootcert=ca.crt sslcert=<cn>.crt sslkey=<cn>.key ..."
   → reply 'S' to the Postgres SSLRequest
-  → terminate TLS, REQUIRE a client cert signed by our CA   (tls.Server verifies)
-  → allow only if cert CN ∈ ALLOWED_CNS                     (else drop + log)
-  → forward to UPSTREAM_HOST:UPSTREAM_PORT (internal PG, read-only role)
+  → terminate TLS, REQUIRE a client cert signed by our CA        (tls.Server verifies)
+  → admit only if the cert fingerprint is ACTIVE in gw_cert       (else drop + log)
+  → refuse everything while the audit DB is unavailable           (fail closed)
+  → per statement:  write audit row  →  forward to PG  →  record the result
 ```
 
-Connection audit (`listening` / `open` / `reject` / `deny` / `close`, with CN
-and duration) is logged to stdout. The CA **private** key never lives in the
-gateway — only the CA certificate (to verify clients) and the gateway's own
-server keypair, all passed base64 via env.
+The CA **private** key never lives in the gateway — only the CA certificate (to
+verify clients) and the gateway's own server keypair, all passed base64 via env.
+
+## Audit
+
+The gateway needs its **own** Postgres (`AUDIT_DATABASE_URL`) — never the proxied
+database. Tables are created and migrated automatically at startup.
+
+| Table | Content | Retention |
+|---|---|---|
+| `gw_event` | one row per statement: who (CN + cert serial), PG user/db, SQL, bound parameters, status, command tags, row count, **returned data** (capped, see `AUDIT_RESULT_MAX_BYTES`), error, duration | monthly partitions |
+| `gw_session` | one row per connection: CN, cert, PG user/db/application, close reason | monthly partitions |
+| `gw_access` | denied attempts with a valid CA-signed but unregistered/revoked cert; live connections cut by a revocation | monthly partitions |
+| `gw_cert` | certificate registry (see below) | kept |
+
+* **Audit before execute**: a statement is forwarded only after its `gw_event`
+  row is committed. If the audit DB cannot be written (down *or* hung — 5 s
+  timeout) the connection is dropped and nothing unaudited reaches Postgres;
+  new connections are refused until it recovers (no restart needed).
+* **Results** are captured as the server streams them and written when the
+  statement completes. Anything beyond `AUDIT_RESULT_MAX_BYTES` is dropped and
+  `result_truncated` is set. Statements cut short by a disconnect or revocation
+  are stored as `interrupted` with whatever was received.
+* **Failed prepares** (Parse/Bind errors with no Execute) are recorded too.
+* **Retention** (`AUDIT_RETENTION_MONTHS`, default 3): month partitions are
+  created ahead of time and dropped once the whole month is older than the
+  window; the boundary month is trimmed row-by-row so "older than 3 months" is
+  literal. Only partitions named `gw_*_YYYY_MM` are ever touched.
+* **Sensitivity**: the audit DB holds copies of production query results and
+  parameters. Protect it like the production database itself.
+
+## Certificates
+
+Certificates are *issued offline* (the CA private key never touches the gateway)
+and *registered* in `gw_cert`; admission is by certificate fingerprint, so an
+unregistered cert signed by our CA is refused and revoking one cert never
+affects a renewed cert with the same CN.
+
+```bash
+# inside the gateway container (e.g. `railway ssh ... sh -lc 'cd /app && node main.js ...'`)
+node main.js cert add    --pem-b64 "$(base64 -w0 alice.crt)" --note "Alice" --issued-by me
+node main.js cert list   [--all]
+node main.js cert revoke --serial <hex> | --cn <name>  [--reason "..."] [--by me]
+node main.js audit tail  [--cn <name>] [--limit 20]
+node main.js audit show  --id <event id>
+```
+
+`cert add` only accepts certificates signed by the configured CA and carrying
+`extendedKeyUsage=clientAuth`. Registry changes are pushed to running gateways
+with `LISTEN/NOTIFY` (poll fallback every `REGISTRY_REFRESH_MS`): a new cert works
+within a second, and **revoking a cert immediately cuts its live connections**.
+No redeploy is involved.
 
 ## Develop
 
