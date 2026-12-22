@@ -382,29 +382,41 @@ export class SessionAuditor {
         tags: [],
       });
 
-    if (!gated || inWindow) {
-      enqueue(await record('running', inWindow ? 'session' : null));
+    if (!gated) {
+      enqueue(await record('running', null));
       return;
     }
     // Fail closed: approval is required but there is nobody to ask.
     if (!this.approvals) throw new ApprovalDeniedError('unavailable');
+    const request = {
+      cn: this.cn,
+      pgUser: this.pgUser,
+      pgDatabase: this.pgDatabase,
+      application: this.application,
+      sql,
+      paramCount: params?.length ?? 0,
+      reason: cls?.reason ?? UNKNOWN_WRITE.reason,
+    };
+
+    if (inWindow) {
+      // Already approved for this connection: no new decision, but every write is
+      // still reported to the group BEFORE it runs. Reported-or-refused.
+      const ref = await record('running', 'session');
+      const delivered = await this.approvals.report({ ...request, eventId: ref.id }, this.approvedUntil - Date.now());
+      if (!delivered) {
+        await this.audit
+          .resolveApproval(ref, 'unavailable', null)
+          .catch((e) => this.log.error(`could not record refusal of event ${ref.id}: ${errMsg(e)}`));
+        throw new ApprovalDeniedError('unavailable');
+      }
+      enqueue(ref);
+      return;
+    }
 
     // Write under approval: record it as pending FIRST (so even a refused or
     // abandoned attempt is on file), then wait for a human decision.
     const ref = await record('pending', null);
-    const decision = await this.approvals.request(
-      {
-        eventId: ref.id,
-        cn: this.cn,
-        pgUser: this.pgUser,
-        pgDatabase: this.pgDatabase,
-        application: this.application,
-        sql,
-        paramCount: params?.length ?? 0,
-        reason: cls?.reason ?? UNKNOWN_WRITE.reason,
-      },
-      this.abort.signal,
-    );
+    const decision = await this.approvals.request({ ...request, eventId: ref.id }, this.abort.signal);
 
     if (decision.outcome === 'approved' || decision.outcome === 'session') {
       try {

@@ -23,6 +23,12 @@ export type ApprovalOutcome =
 export interface ApprovalGate {
   readonly sessionWindowMs: number;
   request(req: ApprovalRequest, signal: AbortSignal): Promise<ApprovalOutcome>;
+  /**
+   * Post a report of a write statement that runs without a new approval because
+   * the connection's approval window is open. Resolves `false` if it could not
+   * be delivered (the caller must then not run the statement).
+   */
+  report(req: ApprovalRequest, windowLeftMs: number): Promise<boolean>;
 }
 
 interface Pending {
@@ -38,6 +44,16 @@ interface TgResult<T> {
   ok: boolean;
   result?: T;
   description?: string;
+  parameters?: { retry_after?: number };
+}
+
+class TelegramError extends Error {
+  constructor(
+    message: string,
+    readonly retryAfterSeconds?: number,
+  ) {
+    super(message);
+  }
 }
 
 interface TgUpdate {
@@ -109,12 +125,12 @@ export class TelegramApprovalService implements ApprovalGate, OnModuleInit, OnAp
         reply_markup: {
           inline_keyboard: [
             [
-              { text: '✅ 允许这一条', callback_data: `a:${token}` },
-              { text: '❌ 拒绝', callback_data: `d:${token}` },
+              { text: '允许这一条', callback_data: `a:${token}` },
+              { text: '拒绝', callback_data: `d:${token}` },
             ],
             [
               {
-                text: `⏱ 允许本连接 ${Math.round(this.config.approvalSessionWindowMs / 60_000)} 分钟`,
+                text: `允许本连接 ${Math.round(this.config.approvalSessionWindowMs / 60_000)} 分钟`,
                 callback_data: `s:${token}`,
               },
             ],
@@ -129,14 +145,36 @@ export class TelegramApprovalService implements ApprovalGate, OnModuleInit, OnAp
 
     return new Promise<ApprovalOutcome>((resolve) => {
       const timer = setTimeout(() => {
-        void this.settle(token, { outcome: 'timeout' }, '⏱ 已超时，语句未执行');
+        void this.settle(token, { outcome: 'timeout' }, '已超时，语句未执行');
       }, this.config.approvalTimeoutMs);
-      const onAbort = () => void this.settle(token, { outcome: 'cancelled' }, '🔌 连接已断开，请求作废');
+      const onAbort = () => void this.settle(token, { outcome: 'cancelled' }, '连接已断开，请求作废');
       signal.addEventListener('abort', onAbort, { once: true });
       this.pending.set(token, { messageId, text, timer, onAbort, signal, resolve });
       // The connection may have gone while the message was being posted.
       if (signal.aborted) onAbort();
     });
+  }
+
+  async report(req: ApprovalRequest, windowLeftMs: number): Promise<boolean> {
+    const text = this.messageText(req, `本连接审批窗口剩余约 ${Math.max(1, Math.ceil(windowLeftMs / 60_000))} 分钟。`, '生产库写操作报备（已按本连接审批窗口免审批执行）');
+    // Delivery is part of the control: one retry (Telegram throttles bursts), then give up.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await this.call('sendMessage', {
+          chat_id: this.config.telegramChatId,
+          text,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          disable_notification: true,
+        });
+        return true;
+      } catch (err) {
+        const wait = err instanceof TelegramError ? err.retryAfterSeconds : undefined;
+        this.logger.warn(`could not post window report for event ${req.eventId}: ${describe(err)}`);
+        if (attempt === 0) await new Promise((r) => setTimeout(r, Math.min((wait ?? 1) * 1000, 5_000)));
+      }
+    }
+    return false;
   }
 
   // ---- decisions ------------------------------------------------------------
@@ -183,13 +221,13 @@ export class TelegramApprovalService implements ApprovalGate, OnModuleInit, OnAp
     const by = `${who} (${cb.from.id})`;
     if (action === 'd') {
       await answer('已拒绝');
-      await this.settle(token, { outcome: 'denied', by }, `❌ 已被 ${escapeHtml(who)} 拒绝`);
+      await this.settle(token, { outcome: 'denied', by }, `已被 ${escapeHtml(who)} 拒绝`);
     } else if (action === 's') {
       await answer('已允许（本连接）');
-      await this.settle(token, { outcome: 'session', by }, `✅ ${escapeHtml(who)} 已允许，本连接有效期内的写操作无需再次审批`);
+      await this.settle(token, { outcome: 'session', by }, `${escapeHtml(who)} 已允许本连接 ${Math.round(this.config.approvalSessionWindowMs / 60_000)} 分钟内的写操作；窗口内每条写操作仍会发到本群报备`);
     } else {
       await answer('已允许');
-      await this.settle(token, { outcome: 'approved', by }, `✅ 已被 ${escapeHtml(who)} 允许`);
+      await this.settle(token, { outcome: 'approved', by }, `已被 ${escapeHtml(who)} 允许`);
     }
   }
 
@@ -250,22 +288,25 @@ export class TelegramApprovalService implements ApprovalGate, OnModuleInit, OnAp
     });
     const json = (await res.json().catch(() => null)) as TgResult<T> | null;
     if (!res.ok || !json?.ok) {
-      throw new Error(`telegram ${method} failed: ${res.status} ${json?.description ?? ''}`.trim());
+      throw new TelegramError(
+        `telegram ${method} failed: ${res.status} ${json?.description ?? ''}`.trim(),
+        json?.parameters?.retry_after,
+      );
     }
     return json.result as T;
   }
 
-  private messageText(r: ApprovalRequest): string {
-    const sql = r.sql.length > SQL_PREVIEW_CHARS ? `${r.sql.slice(0, SQL_PREVIEW_CHARS)}\n…（已截断，完整内容见审计库）` : r.sql;
+  private messageText(r: ApprovalRequest, footer?: string, title = '生产库写操作审批'): string {
+    const sql = r.sql.length > SQL_PREVIEW_CHARS ? `${r.sql.slice(0, SQL_PREVIEW_CHARS)}\n...(已截断，完整内容见审计库)` : r.sql;
     return [
-      '🔐 <b>生产库写操作审批</b>',
+      `<b>${escapeHtml(title)}</b>`,
       `申请人：<code>${escapeHtml(r.cn)}</code>`,
       `DB：<code>${escapeHtml(r.pgUser ?? '?')}</code> @ <code>${escapeHtml(r.pgDatabase ?? '?')}</code>` +
         (r.application ? `（${escapeHtml(r.application)}）` : ''),
       `类型：<code>${escapeHtml(r.reason)}</code> 参数：${r.paramCount} 个（不展示参数值）`,
       `审计事件：#${escapeHtml(r.eventId)}`,
       `<pre>${escapeHtml(sql)}</pre>`,
-      `${Math.round(this.config.approvalTimeoutMs / 1000)} 秒内未处理将自动拒绝。`,
+      footer ?? `${Math.round(this.config.approvalTimeoutMs / 1000)} 秒内未处理将自动拒绝。`,
     ].join('\n');
   }
 }

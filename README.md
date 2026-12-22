@@ -78,6 +78,12 @@ only after an authorised approver presses a button.
   Known limit: a `SELECT` calling a user-defined function that writes looks like
   a read. Don't give the role `CREATE` on schemas, and don't let other roles
   `SET ROLE` into the read-write role (the check is by login user).
+* **Approval window**: "Approve for this connection" opens a window
+  (`APPROVAL_SESSION_MINUTES`). Writes inside it need no new decision, but each
+  one is still posted to the group as a report (no buttons, silent) *before* it
+  runs. If the report cannot be delivered the statement is refused. Reads are
+  never reported. Telegram throttles a group to roughly 20 messages a minute, so
+  a burst of single-statement writes in a window may be refused.
 * **Fail closed**: deny, timeout (`APPROVAL_TIMEOUT_SECONDS`), Telegram errors, or
   the client disconnecting all mean the statement is **not** executed and the
   connection is closed with a clear error. Nothing is forwarded before approval.
