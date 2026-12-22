@@ -104,4 +104,36 @@ docker build -f apps/gateway/Dockerfile -t mtls-gateway .
 ```
 
 The image builds with Nx, then ships the pruned self-contained
-`apps/gateway/dist` (standalone `node main.js`).
+`apps/gateway/dist` plus the Prisma migrations. Its start command is
+`node scripts/db-migrate.mjs && exec node main.js`: pending audit-database
+migrations are applied first (and a failed migration stops the container before
+the gateway serves anything).
+
+## Database migrations (Prisma)
+
+The audit / certificate-registry schema is versioned with
+[Prisma Migrate](https://www.prisma.io/docs/orm/prisma-migrate) in
+`apps/gateway/prisma/` (Prisma is used for migrations only; the gateway talks to
+the database through `pg`). `schema.prisma` mirrors the tables for drift
+detection; partitioning, identity columns, CHECK constraints and the trigger live
+in the raw SQL of each migration.
+
+```bash
+# needs AUDIT_DATABASE_URL
+pnpm nx run gateway:migrate        # apply pending migrations (what the container runs)
+pnpm nx run gateway:migrate-diff   # fail if the database drifted from schema.prisma
+```
+
+Add a change by creating a new folder under `apps/gateway/prisma/migrations/`
+(`<timestamp>_<name>/migration.sql`, hand-written SQL, reviewed in the PR) —
+or `pnpm exec prisma migrate dev --create-only --name <name>` from
+`apps/gateway` against a throw-away database and edit the generated SQL. Never
+edit a migration that has been deployed.
+
+* The gateway no longer creates tables itself: it refuses to start if the
+  database was never migrated or a migration is unfinished.
+* A database created by the earlier built-in migration (tables present, no
+  migration history) is adopted automatically on the first run: the baseline
+  migration is marked as applied, then normal migrations continue.
+* Monthly partitions are **not** part of migrations — the gateway creates and
+  drops them at runtime to enforce retention.

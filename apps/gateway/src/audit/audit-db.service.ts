@@ -8,12 +8,7 @@ import {
 import pg from 'pg';
 
 import { GATEWAY_CONFIG, type GatewayConfig } from '../config';
-import {
-  MIGRATION_LOCK_ID,
-  MIGRATION_STATEMENTS,
-  PARTITIONED_TABLES,
-  type PartitionedTable,
-} from './schema';
+import { PARTITIONED_TABLES, type PartitionedTable } from './schema';
 
 export interface SessionOpen {
   readonly cn: string;
@@ -59,6 +54,7 @@ const PG_NO_PARTITION = '23514';
 const HEALTH_PING_MS = 5_000;
 const QUERY_TIMEOUT_MS = 5_000;
 const MAINTENANCE_MS = 6 * 60 * 60 * 1000;
+const REQUIRED_TABLES = ['gw_cert', 'gw_session', 'gw_event', 'gw_access'];
 
 /**
  * Gateway-owned audit database: statement/session/access audit trail (monthly
@@ -115,8 +111,8 @@ export class AuditDbService implements OnModuleInit, OnApplicationShutdown {
   }
 
   private async init(): Promise<void> {
-    // Startup requires a working audit DB: no audit ⇒ no service.
-    await this.migrate();
+    // Startup requires a working, migrated audit DB: no audit ⇒ no service.
+    await this.verifySchema();
     await this.maintainPartitions();
     await this.sweepOrphans();
     this.healthy = true;
@@ -156,22 +152,36 @@ export class AuditDbService implements OnModuleInit, OnApplicationShutdown {
     }
   }
 
-  // ---- migrations & partition lifecycle ------------------------------------
+  // ---- schema check & partition lifecycle -----------------------------------
 
-  private async migrate(): Promise<void> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query('SELECT pg_advisory_xact_lock($1)', [MIGRATION_LOCK_ID]);
-      for (const stmt of MIGRATION_STATEMENTS) {
-        await client.query(stmt);
+  /**
+   * The schema is owned by Prisma Migrate (`scripts/db-migrate.mjs`, run before
+   * the process starts). Refuse to serve against a database that was never
+   * migrated or whose last migration did not finish.
+   */
+  private async verifySchema(): Promise<void> {
+    const { rows } = await this.pool.query<{ missing: string[]; managed: boolean }>(
+      `SELECT ARRAY(SELECT t FROM unnest($1::text[]) AS t WHERE to_regclass('public.' || t) IS NULL) AS missing,
+              to_regclass('public._prisma_migrations') IS NOT NULL AS managed`,
+      [REQUIRED_TABLES],
+    );
+    const { missing, managed } = rows[0];
+    if (missing.length > 0) {
+      throw new Error(
+        `audit database is not migrated (missing: ${missing.join(', ')}); run scripts/db-migrate.mjs`,
+      );
+    }
+    if (managed) {
+      // Separate query: the table only exists once Prisma has run.
+      const res = await this.pool.query<{ unfinished: string | null }>(
+        `SELECT string_agg(migration_name, ', ') AS unfinished FROM _prisma_migrations
+          WHERE finished_at IS NULL AND rolled_back_at IS NULL`,
+      );
+      if (res.rows[0].unfinished) {
+        throw new Error(
+          `audit database has an unfinished migration (${res.rows[0].unfinished}); resolve it first`,
+        );
       }
-      await client.query('COMMIT');
-    } catch (err) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw err;
-    } finally {
-      client.release();
     }
   }
 

@@ -1,0 +1,96 @@
+// Prisma is used ONLY to version and apply schema migrations
+// (`prisma migrate deploy`); the gateway reads/writes through `pg`.
+//
+// This file mirrors the migrations so `prisma migrate diff` can detect drift.
+// Things Prisma cannot express live in the raw SQL migrations and are NOT
+// described here:
+//   * gw_event / gw_session / gw_access are PARTITIONED BY RANGE (month);
+//     the gateway creates and drops the monthly partitions at runtime
+//     (retention policy), so partitions are never part of a migration.
+//   * GENERATED ALWAYS AS IDENTITY on the id columns.
+//   * CHECK constraints on `status`, the gw_cert_notify trigger and function.
+// Write new migrations by hand: `pnpm exec prisma migrate dev --create-only`
+// (or add a folder under prisma/migrations), review the SQL, then commit.
+
+datasource db {
+  provider = "postgresql"
+}
+
+model gw_access {
+  id          BigInt   @default(autoincrement())
+  ts          DateTime @default(now()) @db.Timestamptz(6)
+  kind        String
+  cn          String?
+  cert_serial String?
+  edge        String?
+  detail      String?
+
+  @@id([id, ts])
+  @@index([cn, ts], map: "gw_access_cn_idx")
+}
+
+model gw_cert {
+  serial         String    @id
+  fingerprint256 String    @unique
+  cn             String
+  subject        String
+  issuer         String
+  not_before     DateTime  @db.Timestamptz(6)
+  not_after      DateTime  @db.Timestamptz(6)
+  pem            String
+  note           String?
+  status         String    @default("active")
+  issued_by      String?
+  created_at     DateTime  @default(now()) @db.Timestamptz(6)
+  revoked_at     DateTime? @db.Timestamptz(6)
+  revoked_reason String?
+  revoked_by     String?
+
+  @@index([cn])
+}
+
+model gw_event {
+  id               BigInt    @default(autoincrement())
+  ts               DateTime  @default(now()) @db.Timestamptz(6)
+  session_id       BigInt
+  cn               String
+  cert_serial      String
+  pg_user          String?
+  pg_database      String?
+  kind             String
+  sql              String
+  sql_truncated    Boolean   @default(false)
+  params           Json?
+  params_truncated Boolean   @default(false)
+  status           String    @default("running")
+  command_tags     String[]
+  row_count        BigInt?
+  result           Json?
+  result_bytes     Int?
+  result_truncated Boolean   @default(false)
+  error_code       String?
+  error_message    String?
+  finished_at      DateTime? @db.Timestamptz(6)
+  duration_ms      Int?
+
+  @@id([id, ts])
+  @@index([cn, ts], map: "gw_event_cn_idx")
+  @@index([session_id, ts], map: "gw_event_session_idx")
+}
+
+model gw_session {
+  id               BigInt    @default(autoincrement())
+  opened_at        DateTime  @default(now()) @db.Timestamptz(6)
+  closed_at        DateTime? @db.Timestamptz(6)
+  cn               String
+  cert_serial      String
+  cert_fingerprint String
+  edge             String?
+  pg_user          String?
+  pg_database      String?
+  application_name String?
+  close_reason     String?
+
+  @@id([id, opened_at])
+  @@index([cn, opened_at], map: "gw_session_cn_idx")
+}
