@@ -195,7 +195,7 @@ async function auditTail(pool: pg.Pool, flags: Args): Promise<number> {
   const limit = Math.min(Number(str(flags, 'limit') ?? 20) || 20, 200);
   const cn = str(flags, 'cn') ?? null;
   const { rows } = await pool.query(
-    `SELECT id, ts, cn, status, row_count, duration_ms, left(replace(sql, E'\\n', ' '), 100) AS sql
+    `SELECT id, ts, cn, status, approval, approved_by, row_count, duration_ms, left(replace(sql, E'\\n', ' '), 100) AS sql
        FROM gw_event
       WHERE ($1::text IS NULL OR cn = $1)
       ORDER BY ts DESC, id DESC
@@ -205,7 +205,8 @@ async function auditTail(pool: pg.Pool, flags: Args): Promise<number> {
   for (const r of rows.reverse()) {
     console.log(
       `#${r.id} ${new Date(r.ts).toISOString()} ${String(r.cn).padEnd(22)} ` +
-        `${String(r.status).padEnd(11)} rows=${r.row_count ?? '-'} ${r.duration_ms ?? '-'}ms  ${r.sql}`,
+        `${String(r.status).padEnd(11)} rows=${r.row_count ?? '-'} ${r.duration_ms ?? '-'}ms  ` +
+        `${r.approval ? `[approval:${r.approval}${r.approved_by ? ` by ${r.approved_by}` : ''}] ` : ''}${r.sql}`,
     );
   }
   return 0;

@@ -60,6 +60,41 @@ database. Tables are created and migrated automatically at startup.
 * **Sensitivity**: the audit DB holds copies of production query results and
   parameters. Protect it like the production database itself.
 
+## Write approval (Telegram)
+
+Optional second gate for connections that are allowed to write. When
+`APPROVAL_PG_USERS` lists a PostgreSQL role (e.g. a read-write role), every
+statement of a connection logging in as that role that is **not provably
+read-only** is held in the gateway, posted to a Telegram group with
+**Approve / Deny / Approve for this connection (N min)** buttons, and forwarded
+only after an authorised approver presses a button.
+
+* **What counts as a write**: allow-list based, from the real PostgreSQL parse
+  tree (`libpg-query`). Only `SELECT` (without `FOR UPDATE`, `INTO`, a
+  data-modifying CTE or a state-changing built-in such as `nextval`), `SHOW`,
+  transaction control, plain `EXPLAIN`, plain `SET`, cursors and `COPY … TO STDOUT`
+  skip approval. Everything else needs it: DML, DDL, `CREATE/ALTER FUNCTION`,
+  `DO`, `CALL`, `EXECUTE`, `COPY FROM`, `LOCK`, unknown or unparseable text.
+  Known limit: a `SELECT` calling a user-defined function that writes looks like
+  a read. Don't give the role `CREATE` on schemas, and don't let other roles
+  `SET ROLE` into the read-write role (the check is by login user).
+* **Fail closed**: deny, timeout (`APPROVAL_TIMEOUT_SECONDS`), Telegram errors, or
+  the client disconnecting all mean the statement is **not** executed and the
+  connection is closed with a clear error. Nothing is forwarded before approval.
+* **Audit**: the statement is recorded as `pending` before the request is
+  sent; the decision, approver (Telegram id) and time are stored on the event
+  (`approval`, `approved_by`, `approved_at`; refused ones end as `denied`).
+* **What Telegram sees**: SQL text (truncated), requester CN, DB user/database,
+  statement type and the *number* of parameters — never parameter values or
+  results.
+* **Approvers**: Telegram user ids listed in `TELEGRAM_APPROVER_IDS`, or with
+  `TELEGRAM_APPROVER_IDS=*` any *current member* of `TELEGRAM_APPROVAL_CHAT_ID`
+  (checked live with `getChatMember`; bots and lookup failures never count — so
+  whoever can add people to the group controls who can approve). Buttons only
+  work in that chat; each request is single-use. Needs a bot
+  (BotFather) in the group; the gateway long-polls the Bot API, no public
+  endpoint. Run a single gateway replica per bot (one `getUpdates` consumer).
+
 ## Certificates
 
 Certificates are *issued offline* (the CA private key never touches the gateway)

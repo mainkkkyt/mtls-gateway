@@ -29,6 +29,22 @@ export interface GatewayConfig {
    * updates, session and access-log writes are always asynchronous-commit.
    */
   readonly auditSyncCommit: boolean;
+  /**
+   * Write statements of connections using one of these PostgreSQL users need
+   * human approval (Telegram). Empty = approval is off.
+   */
+  readonly approvalPgUsers: readonly string[];
+  readonly telegramBotToken: string | null;
+  readonly telegramChatId: string | null;
+  /** Telegram user ids allowed to press Approve / Deny. */
+  readonly telegramApproverIds: readonly number[];
+  /** `TELEGRAM_APPROVER_IDS=*`: any current member of the approval chat may decide. */
+  readonly telegramApproversAny: boolean;
+  readonly telegramApiBase: string;
+  /** How long a write statement waits for a decision before it is refused. */
+  readonly approvalTimeoutMs: number;
+  /** Length of the "approve for this connection" window. */
+  readonly approvalSessionWindowMs: number;
 }
 
 export class ConfigError extends Error {}
@@ -55,7 +71,29 @@ function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number): nu
   return n;
 }
 
+function list(env: NodeJS.ProcessEnv, name: string): string[] {
+  return (env[name] ?? '')
+    .split(',')
+    .map((v) => v.trim())
+    .filter((v) => v !== '');
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
+  const approvalPgUsers = list(env, 'APPROVAL_PG_USERS');
+  const approverEntries = list(env, 'TELEGRAM_APPROVER_IDS');
+  const telegramApproversAny = approverEntries.length === 1 && approverEntries[0] === '*';
+  const telegramApproverIds = (telegramApproversAny ? [] : approverEntries).map((v) => {
+    if (!/^\d+$/.test(v)) throw new ConfigError('env TELEGRAM_APPROVER_IDS must be "*" or comma-separated numeric ids');
+    return Number(v);
+  });
+  const telegramBotToken = env.TELEGRAM_BOT_TOKEN || null;
+  const telegramChatId = env.TELEGRAM_APPROVAL_CHAT_ID || null;
+  if (approvalPgUsers.length > 0 && (!telegramBotToken || !telegramChatId || (!telegramApproversAny && telegramApproverIds.length === 0))) {
+    // Approval was asked for but cannot be performed: refuse to start rather than run ungated.
+    throw new ConfigError(
+      'APPROVAL_PG_USERS is set but TELEGRAM_BOT_TOKEN, TELEGRAM_APPROVAL_CHAT_ID and TELEGRAM_APPROVER_IDS are required',
+    );
+  }
   return {
     listenPort: Number(env.PORT ?? 6432),
     upstreamHost: required(env, 'UPSTREAM_HOST'),
@@ -75,6 +113,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     auditSyncCommit: !['0', 'false', 'no', 'off'].includes(
       (env.AUDIT_SYNC_COMMIT ?? 'true').toLowerCase(),
     ),
+    approvalPgUsers,
+    telegramBotToken,
+    telegramChatId,
+    telegramApproverIds,
+    telegramApproversAny,
+    telegramApiBase: (env.TELEGRAM_API_BASE ?? 'https://api.telegram.org').replace(/\/+$/, ''),
+    approvalTimeoutMs: positiveInt(env, 'APPROVAL_TIMEOUT_SECONDS', 150) * 1000,
+    approvalSessionWindowMs: positiveInt(env, 'APPROVAL_SESSION_MINUTES', 10) * 60_000,
   };
 }
 

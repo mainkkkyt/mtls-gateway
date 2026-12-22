@@ -1,5 +1,7 @@
 import { Logger } from '@nestjs/common';
 
+import { classifyStatement, type StatementClass } from '../approval/statement-classifier';
+import type { ApprovalGate } from '../approval/telegram-approval.service';
 import type {
   AuditDbService,
   EventFinish,
@@ -27,6 +29,24 @@ import {
 
 /** Thrown when a statement cannot be recorded; the connection must be dropped. */
 export class AuditUnavailableError extends Error {}
+
+/** Thrown when a write statement was not approved; the statement is not forwarded. */
+export class ApprovalDeniedError extends Error {
+  constructor(readonly outcome: 'denied' | 'timeout' | 'cancelled' | 'unavailable') {
+    super(`statement not approved: ${outcome}`);
+  }
+}
+
+/** Anything we could not classify is treated as a write. */
+const UNKNOWN_WRITE: StatementClass = { kind: 'write', reason: 'not analysed' };
+const FULL_SQL_BYTES = 1_048_576;
+
+interface Stmt {
+  sql: string;
+  truncated: boolean;
+  /** Classification of the FULL text (the stored sql may be truncated). Only set when approval applies. */
+  cls?: StatementClass;
+}
 
 const MAX_TRACKED = 2_000; // named statements / portals remembered per connection
 
@@ -167,7 +187,7 @@ class ResultCapture {
 
 /** What the client sent since its previous Sync (needed to audit failed prepares). */
 interface Batch {
-  sql: { sql: string; truncated: boolean } | null;
+  sql: Stmt | null;
   params: ReadonlyArray<string | null> | null;
   paramsTruncated: boolean;
   execs: number;
@@ -201,12 +221,17 @@ export class SessionAuditor {
   private readonly log = new Logger(SessionAuditor.name);
   private pgUser: string | null = null;
   private pgDatabase: string | null = null;
-  private readonly stmts = new Map<string, { sql: string; truncated: boolean }>();
+  private readonly stmts = new Map<string, Stmt>();
   private readonly portals = new Map<string, BindMsg>();
   private readonly queue: Pending[] = [];
   private readonly inflight = new Set<Promise<void>>();
   private tapOff = false;
   private batch: Batch = newBatch();
+  /** Write statements of this connection need approval (decided from the login user). */
+  private approvalRequired = false;
+  private approvedUntil = 0;
+  private application: string | null = null;
+  private readonly abort = new AbortController();
 
   constructor(
     private readonly audit: AuditDbService,
@@ -214,6 +239,7 @@ export class SessionAuditor {
     private readonly session: RowRef,
     private readonly cn: string,
     private readonly serial: string,
+    private readonly approvals: ApprovalGate | null = null,
   ) {}
 
   // ---- client → server --------------------------------------------------------
@@ -225,14 +251,20 @@ export class SessionAuditor {
         return;
       case 'Q': {
         const end = f.body.indexOf(0);
-        const sql = utf8Capped(f.body, 0, end === -1 ? f.body.length : end, this.cfg.auditSqlMaxBytes);
-        await this.begin('simple', sql.text, sql.truncated, null, false, []);
+        const stop = end === -1 ? f.body.length : end;
+        const sql = utf8Capped(f.body, 0, stop, this.cfg.auditSqlMaxBytes);
+        const cls = this.approvalRequired ? await classifyStatement(f.body.toString('utf8', 0, stop)) : null;
+        await this.begin('simple', sql.text, sql.truncated, null, false, [], cls);
         return;
       }
       case 'P': {
         const p = parseParse(f.body, this.cfg.auditSqlMaxBytes);
         if (p) {
-          const stmt = { sql: p.query, truncated: p.truncated };
+          const stmt: Stmt = { sql: p.query, truncated: p.truncated };
+          if (this.approvalRequired) {
+            const full = parseParse(f.body, FULL_SQL_BYTES);
+            stmt.cls = full && !full.truncated ? await classifyStatement(full.query) : UNKNOWN_WRITE;
+          }
           remember(this.stmts, p.name, stmt);
           this.batch.sql = stmt;
           this.batch.params = null;
@@ -267,12 +299,21 @@ export class SessionAuditor {
           portal?.params ?? null,
           portal?.paramsTruncated ?? false,
           portal?.resultFormats ?? [],
+          this.approvalRequired ? (stmt?.cls ?? UNKNOWN_WRITE) : null,
         );
         return;
       }
       case 'F': {
         const oid = f.body.length >= 4 ? f.body.readUInt32BE(0) : 0;
-        await this.begin('function', `<FunctionCall oid=${oid}>`, false, null, false, []);
+        await this.begin(
+          'function',
+          `<FunctionCall oid=${oid}>`,
+          false,
+          null,
+          false,
+          [],
+          this.approvalRequired ? { kind: 'write', reason: 'FunctionCall' } : null,
+        );
         return;
       }
       case 'S':
@@ -289,6 +330,9 @@ export class SessionAuditor {
     if (!info || info.protocol !== 196608) return;
     this.pgUser = info.params.user ?? null;
     this.pgDatabase = info.params.database ?? this.pgUser;
+    this.application = info.params.application_name ?? null;
+    this.approvalRequired =
+      this.approvals !== null && this.pgUser !== null && this.cfg.approvalPgUsers.includes(this.pgUser);
     this.audit
       .setSessionStartup(this.session, {
         user: this.pgUser,
@@ -305,30 +349,77 @@ export class SessionAuditor {
     params: ReadonlyArray<string | null> | null,
     paramsTruncated: boolean,
     resultFormats: readonly number[],
+    cls: StatementClass | null = null,
   ): Promise<void> {
-    let ref: RowRef;
-    try {
-      ref = await this.audit.beginEvent({
-        sessionId: this.session.id,
+    // With approval on, anything that is not positively a read waits for a human.
+    const gated = this.approvalRequired && (cls === null || cls.kind === 'write');
+    const inWindow = gated && Date.now() < this.approvedUntil;
+    const record = async (initial: 'running' | 'pending', approval: 'session' | null): Promise<RowRef> => {
+      try {
+        return await this.audit.beginEvent({
+          sessionId: this.session.id,
+          cn: this.cn,
+          certSerial: this.serial,
+          pgUser: this.pgUser,
+          pgDatabase: this.pgDatabase,
+          kind,
+          sql,
+          sqlTruncated,
+          params,
+          paramsTruncated,
+          initial,
+          approval,
+        });
+      } catch (err) {
+        throw new AuditUnavailableError(`could not record statement: ${errMsg(err)}`);
+      }
+    };
+    const enqueue = (ref: RowRef) =>
+      this.queue.push({
+        kind: kind === 'extended' ? 'exec' : 'simple',
+        ref,
+        capture: new ResultCapture(this.cfg.auditResultMaxBytes, resultFormats),
+        tags: [],
+      });
+
+    if (!gated || inWindow) {
+      enqueue(await record('running', inWindow ? 'session' : null));
+      return;
+    }
+    // Fail closed: approval is required but there is nobody to ask.
+    if (!this.approvals) throw new ApprovalDeniedError('unavailable');
+
+    // Write under approval: record it as pending FIRST (so even a refused or
+    // abandoned attempt is on file), then wait for a human decision.
+    const ref = await record('pending', null);
+    const decision = await this.approvals.request(
+      {
+        eventId: ref.id,
         cn: this.cn,
-        certSerial: this.serial,
         pgUser: this.pgUser,
         pgDatabase: this.pgDatabase,
-        kind,
+        application: this.application,
         sql,
-        sqlTruncated,
-        params,
-        paramsTruncated,
-      });
-    } catch (err) {
-      throw new AuditUnavailableError(`could not record statement: ${errMsg(err)}`);
+        paramCount: params?.length ?? 0,
+        reason: cls?.reason ?? UNKNOWN_WRITE.reason,
+      },
+      this.abort.signal,
+    );
+
+    if (decision.outcome === 'approved' || decision.outcome === 'session') {
+      try {
+        await this.audit.resolveApproval(ref, decision.outcome, decision.by);
+      } catch (err) {
+        throw new AuditUnavailableError(`could not record approval: ${errMsg(err)}`);
+      }
+      if (decision.outcome === 'session') this.approvedUntil = Date.now() + this.approvals.sessionWindowMs;
+      enqueue(ref);
+      return;
     }
-    this.queue.push({
-      kind: kind === 'extended' ? 'exec' : 'simple',
-      ref,
-      capture: new ResultCapture(this.cfg.auditResultMaxBytes, resultFormats),
-      tags: [],
-    });
+    await this.audit
+      .resolveApproval(ref, decision.outcome, decision.by ?? null)
+      .catch((e) => this.log.error(`could not record refusal of event ${ref.id}: ${errMsg(e)}`));
+    throw new ApprovalDeniedError(decision.outcome);
   }
 
   // ---- server → client --------------------------------------------------------
@@ -479,6 +570,7 @@ export class SessionAuditor {
 
   /** Connection is gone: keep partial results of unfinished statements, then flush. */
   async shutdown(): Promise<void> {
+    this.abort.abort(); // withdraws any approval request still waiting for a decision
     for (const item of this.queue.splice(0)) {
       if (item.kind !== 'sync') this.persist(item, 'interrupted');
     }

@@ -8,12 +8,13 @@ import {
 import net from 'node:net';
 import tls from 'node:tls';
 
+import { TelegramApprovalService } from '../approval/telegram-approval.service';
 import { AuditDbService, type RowRef } from '../audit/audit-db.service';
 import { GATEWAY_CONFIG, type GatewayConfig } from '../config';
 import { type ActiveCert, CertRegistryService } from '../registry/cert-registry.service';
 import { negotiateSsl } from './pg-protocol';
-import { type Frame, FrameParser } from './pg-wire';
-import { AuditUnavailableError, SessionAuditor } from './session-auditor';
+import { buildFatalError, type Frame, FrameParser } from './pg-wire';
+import { ApprovalDeniedError, AuditUnavailableError, SessionAuditor } from './session-auditor';
 
 /** Largest single protocol message we are willing to buffer (audit needs whole frames). */
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -57,6 +58,7 @@ export class MtlsGatewayService implements OnModuleInit, OnApplicationShutdown {
     @Inject(GATEWAY_CONFIG) private readonly config: GatewayConfig,
     private readonly audit: AuditDbService,
     private readonly registry: CertRegistryService,
+    private readonly approvals: TelegramApprovalService,
   ) {
     this.tlsOptions = {
       ca: config.caCert,
@@ -221,7 +223,14 @@ export class MtlsGatewayService implements OnModuleInit, OnApplicationShutdown {
     session: RowRef,
   ): void {
     const started = Date.now();
-    const auditor = new SessionAuditor(this.audit, this.config, session, cert.cn, cert.serial);
+    const auditor = new SessionAuditor(
+      this.audit,
+      this.config,
+      session,
+      cert.cn,
+      cert.serial,
+      this.approvals.enabled ? this.approvals : null,
+    );
     const upstream = this.config.upstreamTls
       ? tls.connect({
           host: this.config.upstreamHost,
@@ -237,6 +246,10 @@ export class MtlsGatewayService implements OnModuleInit, OnApplicationShutdown {
     // ~40 ms to every round trip.
     client.setNoDelay(true);
     upstream.setNoDelay(true);
+    // A statement can wait minutes for approval with the connection idle: keep
+    // idle-timeout middleboxes from dropping it.
+    client.setKeepAlive(true, 30_000);
+    upstream.setKeepAlive(true, 30_000);
 
     let closeReason: string | null = null;
     const setReason = (r: string) => {
@@ -296,7 +309,20 @@ export class MtlsGatewayService implements OnModuleInit, OnApplicationShutdown {
           }
         }
       } catch (err) {
-        if (err instanceof AuditUnavailableError) {
+        if (err instanceof ApprovalDeniedError) {
+          this.logger.warn(`write not approved edge=${edge} cn=${cert.cn} outcome=${err.outcome}`);
+          setReason(`approval-${err.outcome}`);
+          const message =
+            err.outcome === 'timeout'
+              ? 'statement not executed: approval timed out'
+              : err.outcome === 'unavailable'
+                ? 'statement not executed: approval service unavailable'
+                : 'statement not executed: not approved';
+          // Tell the client why, flush, then close; nothing was forwarded upstream.
+          client.end(buildFatalError(err.outcome === 'unavailable' ? '58000' : '42501', message), () => client.destroy());
+          setTimeout(() => client.destroy(), 2_000).unref();
+          upstream.destroy();
+        } else if (err instanceof AuditUnavailableError) {
           this.logger.error(`audit-unavailable edge=${edge} cn=${cert.cn}: ${errMsg(err)}`);
           kill('audit-unavailable');
         } else {

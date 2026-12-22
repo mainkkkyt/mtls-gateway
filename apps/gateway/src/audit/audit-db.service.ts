@@ -28,9 +28,21 @@ export interface EventBegin {
   readonly sqlTruncated: boolean;
   readonly params: ReadonlyArray<string | null> | null;
   readonly paramsTruncated: boolean;
+  /** 'pending' = waiting for a human decision before the statement may run. */
+  readonly initial?: 'running' | 'pending';
+  /** Set when the statement runs under an earlier "approve for this connection" grant. */
+  readonly approval?: 'session' | null;
 }
 
 export type EventStatus = 'ok' | 'error' | 'aborted' | 'interrupted';
+
+export type ApprovalResult =
+  | 'approved'
+  | 'session'
+  | 'denied'
+  | 'timeout'
+  | 'cancelled'
+  | 'unavailable';
 
 export interface EventFinish {
   readonly status: EventStatus;
@@ -250,7 +262,7 @@ export class AuditDbService implements OnModuleInit, OnApplicationShutdown {
   private async sweepOrphans(): Promise<void> {
     await this.pool.query(
       `UPDATE gw_event SET status = 'interrupted', finished_at = now()
-        WHERE status = 'running' AND ts < now() - interval '10 minutes'`,
+        WHERE status IN ('running', 'pending') AND ts < now() - interval '10 minutes'`,
     );
   }
 
@@ -286,7 +298,7 @@ export class AuditDbService implements OnModuleInit, OnApplicationShutdown {
     );
     await this.relaxedPool.query(
       `UPDATE gw_event SET status = 'interrupted', finished_at = now()
-        WHERE session_id = $1 AND ts >= $2::timestamptz AND status = 'running'`,
+        WHERE session_id = $1 AND ts >= $2::timestamptz AND status IN ('running', 'pending')`,
       [ref.id, ref.ts],
     );
   }
@@ -300,8 +312,8 @@ export class AuditDbService implements OnModuleInit, OnApplicationShutdown {
       pool.query<{ id: string; ts: string }>(
         `INSERT INTO gw_event
            (session_id, cn, cert_serial, pg_user, pg_database, kind,
-            sql, sql_truncated, params, params_truncated)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)
+            sql, sql_truncated, params, params_truncated, status, approval)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)
          RETURNING id::text, ts::text`,
         [
           e.sessionId,
@@ -314,10 +326,30 @@ export class AuditDbService implements OnModuleInit, OnApplicationShutdown {
           e.sqlTruncated,
           e.params === null ? null : JSON.stringify(e.params.map((p) => (p === null ? null : clean(p)))),
           e.paramsTruncated,
+          e.initial ?? 'running',
+          e.initial === 'pending' ? 'pending' : (e.approval ?? null),
         ],
       ),
     );
     return rows[0];
+  }
+
+  /**
+   * Record the human decision. Approvals run on the durable pool and must
+   * succeed before the statement is forwarded; refusals end the event as 'denied'.
+   */
+  async resolveApproval(ref: RowRef, result: ApprovalResult, by: string | null): Promise<void> {
+    const ok = result === 'approved' || result === 'session';
+    await this.pool.query(
+      `UPDATE gw_event
+          SET approval = $3, approved_by = $4, approved_at = now(),
+              status = CASE WHEN $5 THEN 'running' ELSE 'denied' END,
+              finished_at = CASE WHEN $5 THEN NULL ELSE now() END,
+              duration_ms = CASE WHEN $5 THEN NULL ELSE (extract(epoch FROM (now() - ts)) * 1000)::int END,
+              error_message = CASE WHEN $5 THEN NULL ELSE $6 END
+        WHERE id = $1 AND ts = $2::timestamptz`,
+      [ref.id, ref.ts, result, by, ok, `statement not executed: approval ${result}`],
+    );
   }
 
   async finishEvent(ref: RowRef, f: EventFinish): Promise<void> {

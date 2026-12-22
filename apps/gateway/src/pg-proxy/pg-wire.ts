@@ -295,3 +295,22 @@ export function tagRowCount(tag: string): number | null {
   const m = /\s(\d+)$/.exec(tag);
   return m ? Number(m[1]) : null;
 }
+
+/**
+ * A FATAL ErrorResponse frame, sent to a client right before the proxy closes
+ * the connection (e.g. a statement was not approved).
+ */
+export function buildFatalError(code: string, message: string): Buffer {
+  const field = (tag: string, value: string) => Buffer.concat([Buffer.from(tag), Buffer.from(value + '\0')]);
+  const body = Buffer.concat([
+    field('S', 'FATAL'),
+    field('V', 'FATAL'),
+    field('C', code),
+    field('M', message),
+    Buffer.from([0]),
+  ]);
+  const head = Buffer.alloc(5);
+  head.write('E', 0);
+  head.writeUInt32BE(body.length + 4, 1);
+  return Buffer.concat([head, body]);
+}

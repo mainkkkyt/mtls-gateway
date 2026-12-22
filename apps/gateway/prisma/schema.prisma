@@ -8,7 +8,7 @@
 //     the gateway creates and drops the monthly partitions at runtime
 //     (retention policy), so partitions are never part of a migration.
 //   * GENERATED ALWAYS AS IDENTITY on the id columns.
-//   * CHECK constraints on `status`, the gw_cert_notify trigger and function.
+//   * CHECK constraints on `status` / `approval`, the gw_cert_notify trigger and function.
 // Write new migrations by hand: `pnpm exec prisma migrate dev --create-only`
 // (or add a folder under prisma/migrations), review the SQL, then commit.
 
@@ -72,6 +72,9 @@ model gw_event {
   error_message    String?
   finished_at      DateTime? @db.Timestamptz(6)
   duration_ms      Int?
+  approval         String?
+  approved_by      String?
+  approved_at      DateTime? @db.Timestamptz(6)
 
   @@id([id, ts])
   @@index([cn, ts], map: "gw_event_cn_idx")
